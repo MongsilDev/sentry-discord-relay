@@ -52,7 +52,7 @@ python3 app.py
 | `SENTRY_WEBHOOK_URL` | Sentry 알림을 보낼 웹훅 | `DISCORD_WEBHOOK_URL` |
 | `UPTIME_WEBHOOK_URL` | UptimeRobot 알림을 보낼 웹훅 | `DISCORD_WEBHOOK_URL` |
 | `OPS_WEBHOOK_URL` | 내부 작업 알림을 보낼 웹훅.<br>`/notify`에 route를 주지 않으면 여기로 보냄 | `DISCORD_WEBHOOK_URL` |
-| `DATA_DIR` | 카드를 고치려고 보낸 메시지 ID(`messages.json`)와 보낸 카드 기록(`sent.jsonl`)을 저장하는 폴더 | `data` |
+| `DATA_DIR` | 나중에 카드를 고칠 때 쓰는 보낸 메시지 ID(`messages.json`)와 보낸 카드 기록(`sent.jsonl`)을 저장하는 폴더 | `data` |
 | `PORT` | 수신 포트 | `8092` |
 | `HOST` | 바인드 주소 | `127.0.0.1` |
 | `SENTRY_DSN` | 설정하면 중계기 자체 오류를 Sentry로 전송 | 없음 |
