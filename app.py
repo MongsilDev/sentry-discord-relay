@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import logging
 import os
 import re
+import threading
+import time
 
 import sentry_sdk
 from flask import Flask, request
@@ -68,6 +71,8 @@ ROUTES = {
     "ops": os.environ.get("OPS_WEBHOOK_URL", ""),
 }
 STORE = Store(os.path.join(os.environ.get("DATA_DIR", "data"), "messages.json"))
+SENT_LOG = os.path.join(os.environ.get("DATA_DIR", "data"), "sent.jsonl")
+_sent_lock = threading.Lock()
 UPTIMEROBOT_RELAY_TOKEN = os.environ.get("UPTIMEROBOT_RELAY_TOKEN", "")
 RELAY_NOTIFY_TOKEN = os.environ.get("RELAY_NOTIFY_TOKEN", "")
 PORT = int(os.environ.get("PORT", "8092"))
@@ -120,12 +125,26 @@ def should_relay(resource: str, payload: dict) -> bool:
     return resource != "issue" or payload.get("action") in ("created", "resolved")
 
 
-def settle(key: str, make) -> int:
+def record(event: str, source: str, route: str, item: str, mid=None, key: str | None = None,
+           push: bool = False) -> None:
+    """보낸 카드 한 줄을 SENT_LOG에 남긴다. 실패해도 전송 결과에는 영향이 없다."""
+    line = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "event": event, "source": source,
+            "route": route, "push": push, "item": item[:160], "key": key, "id": mid}
+    try:
+        with _sent_lock, open(SENT_LOG, "a", encoding="utf-8") as f:
+            f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    except OSError as e:
+        log.error("전송 기록 실패: %s", e)
+
+
+def settle(key: str, make, source: str) -> int:
     """key로 기억한 카드를 make(원래 카드)가 돌려준 카드로 고친다. 고친 개수."""
     done = 0
     for entry in STORE.pop(key):
         card = make(entry["card"])
-        if edit_json(webhook(entry["route"]), entry["id"], cards.build_message(card, silent=True), components=True):
+        ok = edit_json(webhook(entry["route"]), entry["id"], cards.build_message(card, silent=True), components=True)
+        record("edit" if ok else "edit_failed", source, entry["route"], card["line1"], entry["id"], key)
+        if ok:
             done += 1
     return done
 
@@ -162,7 +181,7 @@ def sentry_hook():
 
     key = sentry_card.issue_key(resource, payload)
     if resource == "issue" and payload.get("action") == "resolved":
-        n = settle(key, lambda c: cards.settled(c, "해결됨")) if key else 0
+        n = settle(key, lambda c: cards.settled(c, "해결됨"), "Sentry") if key else 0
         log.info("Sentry 해결 %s: 카드 %d개 수정", key, n)
         return {"status": "settled", "count": n}, 200
 
@@ -176,6 +195,7 @@ def sentry_hook():
         log.exception("embed 변환 실패: %s", e)
         return {"error": "build failed"}, 400
     mid = send_embed(webhook("sentry"), embed)
+    record("send" if mid is not None else "send_failed", "Sentry", "sentry", embed.get("title", ""), mid, push=True)
     log.warning("Sentry 형식을 인식하지 못해 embed로 전송 %s: %s", "완료" if mid is not None else "실패",
                 embed.get("title", "")[:60])
     return ({"status": "sent"}, 200) if mid is not None else ({"status": "discord failed"}, 502)
@@ -186,6 +206,7 @@ def _send_card(card: dict, source: str, extra: dict | None = None, route: str = 
     message = cards.build_message(card, silent=silent)
     message.update(extra or {})
     mid = send_json(webhook(route), message, components=True)
+    record("send" if mid is not None else "send_failed", source, route, card["line1"], mid, key, push=not silent)
     if mid is None:
         log.error("%s 카드 전송 실패: %s", source, card["line1"][:80])
         return {"status": "discord failed"}, 502
@@ -205,12 +226,19 @@ def uptimerobot_hook(token: str):
         return {"error": "not found"}, 404
     payload = request.get_json(force=True, silent=True)
     if not isinstance(payload, dict):
-        log.warning("UptimeRobot 본문 파싱 실패")
+        raw = request.get_data()
+        # 빈 본문과 null은 연락처 점검용 시험 요청이라 경고로 올리지 않는다
+        if raw.strip() in (b"", b"null"):
+            log.info("UptimeRobot 빈 본문 요청 %dB", len(raw))
+        else:
+            log.warning("UptimeRobot 본문 파싱 실패: %s %dB", request.content_type or "-", len(raw))
         return {"error": "bad payload"}, 400
 
     card = uptime_card.parse(payload)
     if card is None:
         mid = send_json(webhook("uptime"), payload)
+        record("send" if mid is not None else "send_failed", "UptimeRobot", "uptime",
+               uptime_card.source_text(payload), mid, push=True)
         log.warning("UptimeRobot 형식을 인식하지 못해 원문 전달 %s: 키 %s, 내용 %s",
                     mid if mid is not None else "실패", sorted(payload), uptime_card.source_text(payload)[:300])
         return ({"status": "sent"}, 200) if mid is not None else ({"status": "discord failed"}, 502)
@@ -225,7 +253,7 @@ def uptimerobot_hook(token: str):
     if key and uptime_card.is_down(payload):
         return _send_card(card, "UptimeRobot", extra, route="uptime", key=key)
     # 복구는 중단 카드를 고치고, 고칠 카드가 없을 때만 무음으로 새로 올린다
-    if key and settle(key, lambda _c: card):
+    if key and settle(key, lambda _c: card, "UptimeRobot"):
         log.info("UptimeRobot 복구로 중단 카드 수정: %s", name)
         return {"status": "settled"}, 200
     return _send_card(card, "UptimeRobot", extra, route="uptime", silent=True)
@@ -250,7 +278,7 @@ def notify_hook(token: str):
     card = cards.notice(str(payload["title"]), status,
                         payload.get("detail"), payload.get("url"), payload.get("url_label"))
     extra = {"username": str(payload["username"])[:80]} if payload.get("username") else None
-    if key and status == "ok" and settle(key, lambda _c: card):
+    if key and status == "ok" and settle(key, lambda _c: card, "알림"):
         return {"status": "settled"}, 200
     return _send_card(card, "알림", extra, route=route, key=key if status == "fail" else None,
                       silent=status != "fail")

@@ -11,6 +11,7 @@ import os
 import tempfile
 
 import app as app_mod
+app_mod.SENT_LOG = os.path.join(tempfile.mkdtemp(), "sent.jsonl")
 from store import Store
 import cards
 import sentry_card
@@ -241,7 +242,13 @@ def _fake_sender():
     app_mod.DISCORD_WEBHOOK_URL = "https://discord.example/webhooks/1/x"
     app_mod.ROUTES.update(sentry="", uptime="", ops="")
     app_mod.STORE = Store(os.path.join(tempfile.mkdtemp(), "messages.json"))
+    app_mod.SENT_LOG = os.path.join(tempfile.mkdtemp(), "sent.jsonl")
     return sent
+
+
+def _sent_lines():
+    with open(app_mod.SENT_LOG, encoding="utf-8") as f:
+        return [json.loads(x) for x in f]
 
 
 def _fake_editor():
@@ -330,6 +337,43 @@ def test_uptime_up_edits_down_card():
     assert _text(edited[-1][2]).startswith("🟢 **alert-test** 복구"), edited[-1][2]
     client.post("/uptimerobot/tok", json=UR_UP)
     assert len(sent) == 2 and sent[-1][1]["flags"] == 1 << 15 | 1 << 12, "고칠 카드가 없으면 무음으로 올림"
+
+
+def test_sent_log_records_send_and_edit():
+    _fake_sender()
+    _fake_editor()
+    app_mod.UPTIMEROBOT_RELAY_TOKEN = "tok"
+    client = app_mod.app.test_client()
+    client.post("/uptimerobot/tok", json=UR_DOWN)
+    client.post("/uptimerobot/tok", json=UR_UP)
+    lines = _sent_lines()
+    assert [(x["event"], x["source"], x["route"], x["push"]) for x in lines] == [
+        ("send", "UptimeRobot", "uptime", True), ("edit", "UptimeRobot", "uptime", False)], lines
+    assert lines[0]["key"] == "uptime:alert-test" and lines[0]["id"] == "101", lines[0]
+    assert "alert-test" in lines[1]["item"] and lines[0]["at"][:2] == "20", lines
+
+
+def test_uptime_empty_body_not_warning():
+    sent = _fake_sender()
+    app_mod.UPTIMEROBOT_RELAY_TOKEN = "tok"
+    client = app_mod.app.test_client()
+    import logging
+    seen = []
+
+    class H(logging.Handler):
+        def emit(self, r):
+            seen.append(r.levelno)
+    h = H()
+    app_mod.log.addHandler(h)
+    try:
+        for body in (b"null", b""):
+            assert client.post("/uptimerobot/tok", data=body, content_type="application/json").status_code == 400
+        assert logging.WARNING not in seen, seen
+        assert client.post("/uptimerobot/tok", data=b"a=1", content_type="text/plain").status_code == 400
+        assert seen[-1] == logging.WARNING, seen
+    finally:
+        app_mod.log.removeHandler(h)
+    assert not sent
 
 
 def test_sentry_resolved_edits_card():
@@ -462,6 +506,8 @@ if __name__ == "__main__":
         ("내부 알림 key로 카드 수정", test_notify_key_settles_card),
         ("UptimeRobot 복구가 중단 카드를 수정", test_uptime_up_edits_down_card),
         ("Sentry 해결이 카드를 수정", test_sentry_resolved_edits_card),
+        ("보낸 카드 기록", test_sent_log_records_send_and_edit),
+        ("UptimeRobot 빈 본문은 경고 아님", test_uptime_empty_body_not_warning),
         ("Sentry 무음 규칙과 이슈 키", test_sentry_quiet_rules),
         ("Sentry 새 이슈 카드", test_sentry_issue_card),
         ("Sentry 재발 카드", test_sentry_regression_card),
